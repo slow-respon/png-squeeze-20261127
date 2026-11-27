@@ -1,9 +1,10 @@
 // png-squeeze: lossless PNG recompressor for 1280x720 RGBA screenshots.
 // Node 22 stdlib only. Deterministic: no clock, no randomness, no env reads.
-// Strategy: decode the stored RGBA input, reduce colour type (palette <=256
-// colours, grey, grey+alpha, RGB, RGBA), pick each row's filter by the
-// min-sum-of-absolute-values heuristic over filters 0-4, then deflate at
-// level 9 with both default and filtered strategies and keep the smaller.
+// Strategy: decode the stored RGBA input, then try every colour form the
+// image allows (palette in frequency order and in luminance order, grey,
+// grey+alpha, RGB, RGBA), filter each row by the min-sum-of-absolute-values
+// heuristic over filters 0-4, deflate at level 9 with both default and
+// filtered strategies, and keep the smallest complete PNG.
 import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { inflateSync, deflateSync, constants } from 'node:zlib';
 
@@ -93,88 +94,8 @@ function decodePng(buf) {
   return { w, h, px };
 }
 
-// ---- Encode one image losslessly, as small as we can ----
-function encodeImage(px, w, h) {
-  const n = w * h;
-  let allOpaque = true;
-  let isGrey = true;
-  const counts = new Map();
-  for (let i = 0; i < n; i++) {
-    const o = i * 4;
-    const r = px[o];
-    const g = px[o + 1];
-    const b = px[o + 2];
-    const a = px[o + 3];
-    if (a !== 255) allOpaque = false;
-    if (r !== g || g !== b) isGrey = false;
-    const key = (r << 24) | (g << 16) | (b << 8) | a;
-    counts.set(key, (counts.get(key) || 0) + 1);
-  }
-  const unique = counts.size;
-  let colorType;
-  let bpp;
-  let plte = null;
-  let trns = null;
-  let data;
-  if (unique <= 256) {
-    // Palette, entries ordered by frequency (most common first).
-    const entries = [...counts.entries()].sort((x, y) => y[1] - x[1]);
-    const index = new Map();
-    plte = Buffer.alloc(entries.length * 3);
-    const alphas = Buffer.alloc(entries.length);
-    let needTrns = false;
-    for (let i = 0; i < entries.length; i++) {
-      const key = entries[i][0];
-      index.set(key, i);
-      plte[i * 3] = (key >>> 24) & 255;
-      plte[i * 3 + 1] = (key >>> 16) & 255;
-      plte[i * 3 + 2] = (key >>> 8) & 255;
-      alphas[i] = key & 255;
-      if ((key & 255) !== 255) needTrns = true;
-    }
-    if (needTrns) {
-      let last = entries.length - 1;
-      while (last > 0 && alphas[last] === 255) last--;
-      trns = Buffer.from(alphas.subarray(0, last + 1));
-    }
-    colorType = 3;
-    bpp = 1;
-    data = Buffer.alloc(n);
-    for (let i = 0; i < n; i++) {
-      const o = i * 4;
-      const key = (px[o] << 24) | (px[o + 1] << 16) | (px[o + 2] << 8) | px[o + 3];
-      data[i] = index.get(key);
-    }
-  } else if (isGrey && allOpaque) {
-    colorType = 0;
-    bpp = 1;
-    data = Buffer.alloc(n);
-    for (let i = 0; i < n; i++) data[i] = px[i * 4];
-  } else if (isGrey) {
-    colorType = 4;
-    bpp = 2;
-    data = Buffer.alloc(n * 2);
-    for (let i = 0; i < n; i++) {
-      data[i * 2] = px[i * 4];
-      data[i * 2 + 1] = px[i * 4 + 3];
-    }
-  } else if (allOpaque) {
-    colorType = 2;
-    bpp = 3;
-    data = Buffer.alloc(n * 3);
-    for (let i = 0; i < n; i++) {
-      data[i * 3] = px[i * 4];
-      data[i * 3 + 1] = px[i * 4 + 1];
-      data[i * 3 + 2] = px[i * 4 + 2];
-    }
-  } else {
-    colorType = 6;
-    bpp = 4;
-    data = px;
-  }
-
-  // Per-row filter choice: try filters 0-4, keep the one whose filtered
-  // bytes have the smallest sum of absolute (signed) values.
+// ---- Filter rows by min-sum, then deflate at level 9 (two strategies) ----
+function filterAndDeflate(data, w, h, bpp) {
   const stride = w * bpp;
   const filtered = Buffer.alloc(h * (stride + 1));
   const scratch = Buffer.alloc(stride);
@@ -222,8 +143,6 @@ function encodeImage(px, w, h) {
     }
     filtered[y * (stride + 1)] = bestF;
   }
-
-  // Deflate at level 9 with two strategies; keep the smaller stream.
   const dflt = deflateSync(filtered, {
     level: 9,
     memLevel: 9,
@@ -234,8 +153,10 @@ function encodeImage(px, w, h) {
     memLevel: 9,
     strategy: constants.Z_FILTERED,
   });
-  const idat = dflt.length <= flt.length ? dflt : flt;
+  return dflt.length <= flt.length ? dflt : flt;
+}
 
+function assemblePng(w, h, colorType, plte, trns, idat) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
   ihdr.writeUInt32BE(h, 4);
@@ -253,6 +174,97 @@ function encodeImage(px, w, h) {
   parts.push(chunk('IDAT', idat));
   parts.push(chunk('IEND', Buffer.alloc(0)));
   return Buffer.concat(parts);
+}
+
+// ---- Encode one image losslessly: try every allowed form, keep smallest ----
+function encodeImage(px, w, h) {
+  const n = w * h;
+  let allOpaque = true;
+  let isGrey = true;
+  const counts = new Map();
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    const r = px[o];
+    const g = px[o + 1];
+    const b = px[o + 2];
+    const a = px[o + 3];
+    if (a !== 255) allOpaque = false;
+    if (r !== g || g !== b) isGrey = false;
+    const key = (r << 24) | (g << 16) | (b << 8) | a;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const unique = counts.size;
+  const candidates = [];
+
+  if (unique <= 256) {
+    const entries = [...counts.entries()];
+    const byFreq = entries.slice().sort((x, y) => y[1] - x[1] || x[0] - y[0]);
+    const lum = (key) =>
+      0.299 * ((key >>> 24) & 255) +
+      0.587 * ((key >>> 16) & 255) +
+      0.114 * ((key >>> 8) & 255);
+    const byLum = entries.slice().sort((x, y) => lum(x[0]) - lum(y[0]) || x[0] - y[0]);
+    for (const ordered of [byFreq, byLum]) {
+      const index = new Map();
+      const plte = Buffer.alloc(ordered.length * 3);
+      const alphas = Buffer.alloc(ordered.length);
+      let needTrns = false;
+      for (let i = 0; i < ordered.length; i++) {
+        const key = ordered[i][0];
+        index.set(key, i);
+        plte[i * 3] = (key >>> 24) & 255;
+        plte[i * 3 + 1] = (key >>> 16) & 255;
+        plte[i * 3 + 2] = (key >>> 8) & 255;
+        alphas[i] = key & 255;
+        if ((key & 255) !== 255) needTrns = true;
+      }
+      let trns = null;
+      if (needTrns) {
+        let last = ordered.length - 1;
+        while (last > 0 && alphas[last] === 255) last--;
+        trns = Buffer.from(alphas.subarray(0, last + 1));
+      }
+      const data = Buffer.alloc(n);
+      for (let i = 0; i < n; i++) {
+        const o = i * 4;
+        const key = (px[o] << 24) | (px[o + 1] << 16) | (px[o + 2] << 8) | px[o + 3];
+        data[i] = index.get(key);
+      }
+      candidates.push({ colorType: 3, bpp: 1, data, plte, trns });
+    }
+  }
+  if (isGrey && allOpaque) {
+    const data = Buffer.alloc(n);
+    for (let i = 0; i < n; i++) data[i] = px[i * 4];
+    candidates.push({ colorType: 0, bpp: 1, data, plte: null, trns: null });
+  } else if (isGrey) {
+    const data = Buffer.alloc(n * 2);
+    for (let i = 0; i < n; i++) {
+      data[i * 2] = px[i * 4];
+      data[i * 2 + 1] = px[i * 4 + 3];
+    }
+    candidates.push({ colorType: 4, bpp: 2, data, plte: null, trns: null });
+  } else if (allOpaque) {
+    if (unique > 256) {
+      const data = Buffer.alloc(n * 3);
+      for (let i = 0; i < n; i++) {
+        data[i * 3] = px[i * 4];
+        data[i * 3 + 1] = px[i * 4 + 1];
+        data[i * 3 + 2] = px[i * 4 + 2];
+      }
+      candidates.push({ colorType: 2, bpp: 3, data, plte: null, trns: null });
+    }
+  } else if (unique > 256) {
+    candidates.push({ colorType: 6, bpp: 4, data: px, plte: null, trns: null });
+  }
+
+  let best = null;
+  for (const c of candidates) {
+    const idat = filterAndDeflate(c.data, w, h, c.bpp);
+    const png = assemblePng(w, h, c.colorType, c.plte, c.trns, idat);
+    if (!best || png.length < best.length) best = png;
+  }
+  return best;
 }
 
 // ---- Driver: answer every instance in /input ----
